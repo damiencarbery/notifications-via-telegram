@@ -66,28 +66,23 @@ class NotificationsViaTelegram {
 		if ( empty( $chat_id ) || empty( $bot_token ) ) {
 			return false;
 		}
+
 		$url = "https://api.telegram.org/bot{$bot_token}/sendMessage";
-		$data = array( 'chat_id' => $chat_id, 'text' => $message );
+		$data = array( 'chat_id' => $chat_id, 'text' => strip_tags( $message ) );
 
-		$ch = curl_init( $url );
-		curl_setopt( $ch, CURLOPT_POST, 1 );
-		curl_setopt( $ch, CURLOPT_POSTFIELDS, http_build_query( $data ) );
-		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
-		curl_setopt( $ch, CURLOPT_HEADER, false );
-		curl_setopt( $ch, CURLOPT_VERBOSE, true );
-		curl_setopt( $ch, CURLOPT_SSL_VERIFYPEER, false );
+		$response = wp_remote_get( $url . '?' . http_build_query($data), array( 'timeout' => 120, 'httpversion' => '1.1' ) );
+		if ( ! is_wp_error( $response ) ) {
+			$body = wp_remote_retrieve_body( $response );
+			$json_response = json_decode( $body, true );
 
-		$r = curl_exec( $ch );
-		curl_close( $ch );
-
-		$response = json_decode( $r, true );
-
-		if ( is_array( $response ) && isset( $response['ok'] ) ) {
-			return $response['ok'];
+			if ( is_array( $json_response ) && isset( $json_response['ok'] ) ) {
+				return $json_response['ok'];
+			}
+			else {
+				return false;
+			}
 		}
-		else {
-			return false;
-		}
+		return false;
 	}
 
 
@@ -97,8 +92,9 @@ class NotificationsViaTelegram {
 			if ( !empty( trim( $_REQUEST['message'] ) ) ) {
 				// Append name of user that sent the message.
 				$current_user = wp_get_current_user();
-				$message = sprintf( '%s - from %s', wp_unslash( $_REQUEST['message'] ), esc_html( $current_user->user_login ) );
+				$message = wp_sprintf( '%s - from %s', wp_unslash( $_REQUEST['message'] ), esc_html( $current_user->user_login ) );
 				// ToDo: Consider whether adding a timestamp is necessary.
+				// ToDo: Consider appending site name or url.
 
 				$response = $this->send_telegram_message( $message );
 
@@ -132,13 +128,21 @@ class NotificationsViaTelegram {
 
 	public function settings_section_callback() {
 		echo '<p>', __( 'Enter the Chat ID and Bot token.', 'notifications-via-telegram' ), '</p>';
-		echo '<p>', sprintf( __( 'To get the bot token you can follow the <a href="%s">official instructions to create a bot and get its token</a>.', 'notifications-via-telegram' ), 'https://core.telegram.org/bots/features#creating-a-new-bot' ), '</p>';
+		echo '<p>', wp_sprintf( __( 'To get the bot token you can follow the <a href="%s">official instructions to create a bot and get its token</a>.', 'notifications-via-telegram' ), 'https://core.telegram.org/bots/features#creating-a-new-bot' ), '</p>';
 	}
 
 
+	// Display the text fields and the help text.
 	public function settings_field_callback( $args ) {
 		$option_value = get_option( $args['name'] );
 		printf( '<input type="text" name="%s" id="%s" value="%s" placeholder="%s" />', $args['name'], $args['name'], $option_value, $args['placeholder'] );
+
+		if ( $this->bot_token_option == $args['name'] ) {
+			echo '<p>', wp_sprintf( __( 'The Bot token is a long alphanumeric string that looks like <code>%s</code>', 'notifications-via-telegram' ), '110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw' ), '</p>';
+		}
+		if ( $this->chat_id_option == $args['name'] ) {
+			echo '<p>', wp_sprintf( __( 'The Chat ID is a numeric string that looks like <code>%s</code>', 'notifications-via-telegram' ), '1234567890' ), '</p>';
+		}
 	}
 
 
@@ -215,3 +219,72 @@ function nvt_rest_post_search_query( $query_args, $request ) {
 
 	return $query_args;
 }
+
+
+class SendNotificationsViaTelegram {
+	private $actions2run;  // Array of actions and their callbacks.
+
+	// Initialize the plugin variables.
+	public function __construct() {
+		$this->actions2run = array();
+
+		$this->init();
+	}
+
+
+	// Set up WordPress specfic actions.
+	public function init() {
+		// Send notification when a user logs in.
+		//add_action( 'wp_login', array( $this, 'user_logged_in' ), 10, 2 );
+		$this->actions2run['wp_login'] = array( array( $this, 'user_logged_in' ), 10, 2 );
+		// When a page is viewed. This is only for testing.
+		//add_action( 'wp_footer', array( $this, 'page_viewed' ) );
+		$this->actions2run['wp_footer'] = array( array( $this, 'page_viewed' ) );
+		
+		add_action( 'plugins_loaded', array( $this, 'setup_actions' ), 100 );
+	}
+
+
+	public function setup_actions() {
+		// Allow default actions to be removed (or added).
+		$this->actions2run = apply_filters( 'SendNotificationsViaTelegram_actions', $this->actions2run );
+
+		foreach ( $this->actions2run as $action => $data ) {
+			//error_log( wp_sprintf( '%s: %s', $action, var_export( $data, true ) ) );
+			$priority = isset( $data[1] ) ? $data[1] : 10;
+			$arg_count = isset( $data[2] ) ? $data[1] : 1;
+			add_action( $action, $data[0], $priority, $arg_count );
+		}
+	}
+
+
+	// Send a message when someone logs in.
+	public function user_logged_in( $user_login, WP_User $user ) {
+		$requester_ip = isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : 'unknown IP';
+		$message = wp_sprintf( 'Login: %s logged in from %s.', $user->data->user_login, $requester_ip );
+
+		if ( function_exists('nvt_send_message') ) {
+			nvt_send_message( $message );
+		}
+	}
+
+
+	// Send a message when a page is viewed.
+	public function page_viewed() {
+		$message = '';
+		$url = get_permalink();
+
+		if ( is_user_logged_in() ) {
+			$user = wp_get_current_user();
+			$message = wp_sprintf( 'Page viewed: %s by %s', $url, $user->user_login );
+		}
+		else {
+			$message = wp_sprintf( 'Page viewed: %s', $url );
+		}
+		if ( function_exists('nvt_send_message') ) {
+			nvt_send_message( $message );
+		}
+	}
+}
+
+$SendNotificationsViaTelegram = new SendNotificationsViaTelegram();
